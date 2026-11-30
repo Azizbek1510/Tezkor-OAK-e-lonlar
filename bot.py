@@ -19,6 +19,8 @@ import os
 import re
 import subprocess
 import hashlib
+import socket
+import threading
 import time
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
@@ -625,7 +627,7 @@ def fetch_uza_page(page: int, lang: str = "oz", category: str = "announcement") 
     for i in range(3):
         try:
             r = _session.get(UZA_API_BASE + category,
-                             params={"per_page": UZA_PER_PAGE, "page": page, "_f": "json", "_l": lang}, timeout=40)
+                             params={"per_page": UZA_PER_PAGE, "page": page, "_f": "json", "_l": lang}, timeout=(10, 40))
             if r.status_code == 404:
                 log.warning("UzA bo'limi topilmadi: %s", category)
                 return []
@@ -847,15 +849,89 @@ def build_message(item: dict, section: str, pdf_link: str | None = None,
     return "\n\n".join(parts)
 
 
+# ---------------- Tarmoq: uzilishlarga chidamlilik ----------------
+RUN_STARTED = time.time()
+POST_DEADLINE = int(os.environ.get("POST_DEADLINE_SEC", "540"))   # 9 daqiqadan keyin yangi post boshlanmaydi
+HARD_DEADLINE = int(os.environ.get("HARD_DEADLINE_SEC", "780"))   # 13 daqiqada osilib qolgan ish majburan to'xtaydi
+OAK_DOWN = ""            # shu ishga tushirishda OAK ochilmadi — qolgan so'rovlar kutmasdan o'tkazib yuboriladi
+OAK_DOWN_ALERT_MIN = 60  # OAK shuncha daqiqa ochilmasa — adminga xabar
+TG_SAFE_METHODS = {"getMe", "getChat", "getUpdates", "editMessageCaption", "editMessageText", "deleteMessage",
+                   "deleteMessages", "setMyCommands", "setMyDescription", "setMyShortDescription",
+                   "answerCallbackQuery", "getChatMember"}
+
+
+def is_net_error(e: BaseException | str) -> bool:
+    """Internet/DNS/sayt serveri muammosi (bot kodi yoki sayt tuzilishi emas)."""
+    if isinstance(e, (requests.ConnectionError, requests.Timeout)):
+        return True
+    t = str(e)
+    return any(k in t for k in ("NameResolution", "Failed to resolve", "Max retries exceeded", "timed out",
+                                "Connection aborted", "Connection reset", "Connection refused",
+                                "Failed to establish", "RemoteDisconnected", "SSLError", "Temporary failure",
+                                " 502 ", " 503 ", " 504 ", " 500 ", "Bad Gateway", "Service Unavailable", "Server Error", "Gateway Timeout"))
+
+
+def _before_send(e: BaseException) -> bool:
+    """So'rov serverga yetib bormagani aniq bo'lgan xatolar (qayta yuborish takror post bermaydi)."""
+    if isinstance(e, requests.ConnectTimeout):
+        return True
+    t = repr(e)
+    return any(k in t for k in ("NameResolution", "Failed to resolve", "NewConnectionError",
+                                "Failed to establish", "SSLError", "Connection refused"))
+
+
+def dns_ok(host: str, wait: float = 15) -> bool:
+    """Domen manzilini aniqlash (DNS) — osilib qolmasligi uchun alohida oqimda, ko'pi bilan `wait` soniya."""
+    res = {}
+    def look():
+        try:
+            res["ok"] = bool(socket.getaddrinfo(host, 443))
+        except OSError as ex:
+            res["err"] = str(ex)
+    th = threading.Thread(target=look, daemon=True)
+    th.start()
+    th.join(wait)
+    return bool(res.get("ok"))
+
+
+def start_watchdog() -> None:
+    """Qo'riqchi: ish HARD_DEADLINE dan oshsa (sayt/tarmoq osilib qolsa) jarayon to'xtatiladi.
+    Holat har bir postdan keyin diskka saqlanadi, shuning uchun hech narsa yo'qolmaydi va
+    GitHub'dagi "Holatni saqlash" bosqichi albatta ishlaydi (navbatdagi ishga tushirishlar bekor bo'lmaydi)."""
+    def guard():
+        time.sleep(HARD_DEADLINE)
+        log.error("⏱ Ish %d soniyadan oshib ketdi (tarmoq osilib qoldi) — to'xtatildi. Keyingi tekshiruv davom ettiradi.",
+                  HARD_DEADLINE)
+        logging.shutdown()
+        os._exit(3)
+    threading.Thread(target=guard, daemon=True).start()
+
+
 def _tg(method: str, data: dict, files: dict | None = None) -> dict:
-    """Telegram Bot API so'rovi (limitga tushsa kutib, qayta urinadi)."""
+    """Telegram Bot API so'rovi (limitga tushsa kutib, qayta urinadi).
+    Tarmoq uzilsa ham qayta urinadi — lekin post yuborishda faqat so'rov Telegram'ga yetib bormagani aniq
+    bo'lsa (aks holda post ikki marta chiqishi mumkin)."""
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
-    for _ in range(5):
-        r = requests.post(url, data=data, files=files, timeout=60)
+    for attempt in range(5):
+        try:
+            r = requests.post(url, data=data, files=files, timeout=(15, 60))
+        except requests.RequestException as e:
+            if attempt < 3 and (method in TG_SAFE_METHODS or _before_send(e)):
+                log.warning("Telegram'ga ulanishda uzilish (%s, %d/3): %s", method, attempt + 1, e)
+                time.sleep(5 * (attempt + 1))
+                for f in (files or {}).values():           # fayl qayta o'qilishi uchun boshiga qaytaramiz
+                    fo = f[1] if isinstance(f, tuple) and len(f) > 1 else f
+                    if hasattr(fo, "seek"):
+                        fo.seek(0)
+                continue
+            raise RuntimeError(f"Telegram'ga ulanib bo'lmadi ({method}): {e}") from None
         if r.status_code == 429:
             wait = r.json().get("parameters", {}).get("retry_after", 10)
             log.info("Telegram limit, %s soniya kutamiz", wait)
             time.sleep(wait + 1)
+            continue
+        if r.status_code >= 500 and attempt < 3 and method in TG_SAFE_METHODS:
+            time.sleep(5 * (attempt + 1))
             continue
         if not r.ok:
             raise RuntimeError(f"Telegram xatosi ({method}): {r.status_code} {r.text}")
@@ -1683,7 +1759,9 @@ def save_state(seen=None) -> None:
         if len(users) > 5000:
             PRIV["users"] = dict(list(users.items())[-5000:])
         STATE["vault"] = _fernet().encrypt(json.dumps(PRIV, ensure_ascii=False).encode()).decode()
-    STATE_FILE.write_text(json.dumps(STATE, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp = STATE_FILE.with_suffix(".tmp")                # avval vaqtinchalik faylga, keyin bir zumda almashtiramiz —
+    tmp.write_text(json.dumps(STATE, ensure_ascii=False, indent=1), encoding="utf-8")   # yozish uzilsa ham
+    os.replace(tmp, STATE_FILE)                        # state.json buzilmaydi
 
 
 def migrate_skipped(seen: set[int]) -> None:
@@ -1727,20 +1805,28 @@ def oak_norm(text: str) -> str:
 
 
 def oak_get(path: str, params: dict | None = None) -> dict:
-    """OAK API'dan JSON oladi (3 marta urinadi)."""
-    last = ""
+    """OAK API'dan JSON oladi (3 marta urinadi). Sayt ochilmasa — shu ishga tushirishning qolgan qismida
+    OAK'ka boshqa murojaat qilinmaydi (har so'rovda minutlab kutib, ishni osiltirib qo'ymaslik uchun)."""
+    global OAK_DOWN
+    if OAK_DOWN:
+        raise RuntimeError(f"OAK API ochilmadi: {path} — {OAK_DOWN}")
+    last, net = "", True
     for i in range(3):
         try:
-            r = _session.get(BASE + path, params=params, timeout=40,
+            r = _session.get(BASE + path, params=params, timeout=(10, 40),
                              headers={"Accept": "application/json"})
             if r.status_code == 404:
                 return {}
             r.raise_for_status()
             return r.json()
         except (requests.RequestException, ValueError) as e:
-            last = str(e)
+            last, net = str(e), is_net_error(e)
             log.warning("OAK API (%s/3) %s: %s", i + 1, path, e)
+            if net and "NameResolution" in last:           # DNS ishlamayapti — qayta urinish foyda bermaydi
+                break
             time.sleep(4 * (i + 1))
+    if net:
+        OAK_DOWN = last
     raise RuntimeError(f"OAK API ochilmadi: {path} — {last}")
 
 
@@ -1788,12 +1874,39 @@ def oak_detail(pid: int) -> tuple[dict, str] | None:
 
 
 def oak_alert_failure(err: str) -> None:
-    """OAK sayti o'zgarib, bot e'lon topa olmasa — adminga kuniga bir marta xabar."""
+    """OAK'dan e'lon olinmadi. Ikki xil holat:
+    • tarmoq/DNS/sayt serveri ishlamayapti — bu vaqtinchalik: xabar faqat OAK_DOWN_ALERT_MIN daqiqadan
+      ko'proq davom etsa yuboriladi, sayt tiklanganda "yana ishlayapti" xabari keladi;
+    • sayt javob beryapti, lekin tuzilishi o'zgargan — darhol (kuniga bir marta) xabar."""
+    now = datetime.now(timezone.utc)
+    if is_net_error(err):
+        since = STATE.setdefault("oak_down_since", now.isoformat())
+        mins = (now - datetime.fromisoformat(since)).total_seconds() / 60
+        log.warning("OAK sayti ochilmayapti (%.0f daqiqadan beri) — UzA bilan davom etamiz", mins)
+        if mins >= OAK_DOWN_ALERT_MIN and not STATE.get("oak_down_alerted"):
+            STATE["oak_down_alerted"] = now.isoformat()
+            dns = "DNS (domen manzili) topilmayapti" if ("resolve" in err or "NameResolution" in err) else "sayt javob bermayapti"
+            alert_admins("⚠️ <b>OAK sayti " + f"{mins // 60:.0f} soat {mins % 60:.0f} daqiqadan beri ochilmayapti</b>"
+                         f" ({dns}).\n\nBu sayt yoki internet tomonidagi vaqtinchalik nosozlik, botning xatosi emas. "
+                         "Bot har tekshiruvda qayta urinadi, sayt ochilishi bilan qolib ketgan e’lonlar avtomatik chiqadi. "
+                         f"UzA e’lonlari chiqishda davom etadi.\n\n<i>Eslatma: {MAX_AGE_DAYS} kundan eski bo‘lib qolgan e’lonlar chiqmaydi.</i>")
+        return
     last = STATE.get("oak_fail_alert", "")
-    if last < (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat():
-        STATE["oak_fail_alert"] = datetime.now(timezone.utc).isoformat()
-        alert_admins("⚠️ <b>OAK saytidan e’lonlarni o‘qib bo‘lmayapti.</b>\n\nSayt yana o‘zgargan bo‘lishi mumkin. "
-                     "UzA e’lonlari chiqishda davom etadi.\n\nXato: <code>" + html.escape(err[:250]) + "</code>")
+    if last < (now - timedelta(hours=24)).isoformat():
+        STATE["oak_fail_alert"] = now.isoformat()
+        alert_admins("⚠️ <b>OAK saytidan e’lonlarni o‘qib bo‘lmayapti.</b>\n\nSayt ochilyapti, lekin javobi kutilganidek emas — "
+                     "sayt tuzilishi o‘zgargan bo‘lishi mumkin. UzA e’lonlari chiqishda davom etadi.\n\nXato: <code>"
+                     + html.escape(err[:250]) + "</code>")
+
+
+def oak_alive() -> None:
+    """OAK ishlayapti — nosozlik belgilarini tozalaymiz, avval xabar berilgan bo'lsa "tiklandi" deymiz."""
+    since = STATE.pop("oak_down_since", None)
+    if STATE.pop("oak_down_alerted", None) and since:
+        mins = (datetime.now(timezone.utc) - datetime.fromisoformat(since)).total_seconds() / 60
+        alert_admins(f"✅ <b>OAK sayti yana ishlayapti</b> ({mins // 60:.0f} soat {mins % 60:.0f} daqiqa ochilmadi). "
+                     "Qolib ketgan e’lonlar kanalga chiqarilmoqda.")
+    STATE.pop("oak_fail_alert", None)
 
 
 def collect(seen: set[int], deep: bool, full: bool = False) -> list[tuple[dict, str]]:
@@ -1802,6 +1915,12 @@ def collect(seen: set[int], deep: bool, full: bool = False) -> list[tuple[dict, 
     Chuqur tekshiruv: oxirgi OAK_DEEP_DAYS kun (navbat bo'lsa — DEEP_DAYS). To'liq: START_DATE gacha.
     Har qanday holatda MAX_AGE_DAYS kundan eski e'lon olinmaydi."""
     start = age_start(parse_date(START_DATE))
+    global OAK_DOWN
+    if not OAK_DOWN and not dns_ok("oak.uz"):
+        OAK_DOWN = "Failed to resolve 'oak.uz' (DNS javob bermadi)"
+    if OAK_DOWN:
+        oak_alert_failure(OAK_DOWN)
+        return []
     days = DEEP_DAYS if STATE.get("backlog") else OAK_DEEP_DAYS
     bound = start if full or not deep else max(start, today_uz() - timedelta(days=days))
     limit = FULL_MAX_PAGES if full else DEEP_MAX_PAGES * 2
@@ -1820,7 +1939,7 @@ def collect(seen: set[int], deep: bool, full: bool = False) -> list[tuple[dict, 
                     oak_alert_failure("e’lonlar ro‘yxati bo‘sh keldi")
                 break
             if lst == 8 and page == 1:
-                STATE.pop("oak_fail_alert", None)            # ishlayapti
+                oak_alive()                                   # ishlayapti
             known, dates = 0, []
             for raw in rows:
                 try:
@@ -2568,6 +2687,9 @@ def run_once() -> None:
         log.info("Bot: @%s", BOT_USERNAME or "?")
         setup_bot_profile()
     except RuntimeError as e:
+        if is_net_error(e) and not is_fatal(str(e)):
+            log.warning("Telegram vaqtincha ochilmadi: %s — keyingi tekshiruvda qayta urinamiz", e)
+            return
         log.error("❌ BOT_TOKEN ishlamayapti: %s", e)
         raise SystemExit("BOT_TOKEN noto'g'ri yoki bekor qilingan — GitHub Secrets'da yangilang")
     # Imzo — kanalning haqiqiy joriy manzili (kanal nomi o'zgarsa, imzo ham o'zi o'zgaradi)
@@ -2583,7 +2705,11 @@ def run_once() -> None:
         migrate_skipped(seen)
 
     # 0) Admin buyruqlari (Telegram)
-    cmds = read_admin_commands()
+    try:
+        cmds = read_admin_commands()
+    except RuntimeError as e:                          # Telegram bilan uzilish — buyruqlar keyingi safar o'qiladi
+        log.warning("Admin buyruqlari o'qilmadi: %s", e)
+        cmds = []
     cmd_ids = []
     for c in cmds:
         if c["cmd"] in ("/start", "/yordam", "/help"):
@@ -2682,6 +2808,9 @@ def run_once() -> None:
     dups = 0
     fatal_error = ""
     for item, section in batch:
+        if time.time() - RUN_STARTED > POST_DEADLINE:
+            log.info("⏱ Vaqt chegarasi (%d s) — qolgan e'lonlar keyingi tekshiruvda chiqadi", POST_DEADLINE)
+            break
         is_uza = item.get("source") == "uza"
         try:
             # Takror ma'lumot (lotin/kirill nusxasi yoki aynan bir xil matn) — chiqmaydi; tuzatilgan e'lon — chiqadi
@@ -2792,6 +2921,7 @@ def main() -> None:
                 log.exception("Kutilmagan xato: %s", e)
             time.sleep(LOOP_INTERVAL)
     else:
+        start_watchdog()
         run_once()
 
 
