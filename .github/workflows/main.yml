@@ -20,7 +20,7 @@ concurrency:
 jobs:
   post:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
         with:
@@ -32,6 +32,7 @@ jobs:
           cache: "pip"
       - run: pip install -r requirements.txt
       - name: Yangi e'lonlarni yuborish
+        timeout-minutes: 15   # osilib qolsa ham to'xtaydi va holat baribir saqlanadi (keyingi ishga tushirishlar bekor bo'lmaydi)
         run: python bot.py
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
@@ -42,6 +43,7 @@ jobs:
           DATA_KEY: ${{ secrets.DATA_KEY }}
       - name: Holatni saqlash
         if: always()
+        timeout-minutes: 3
         run: |
           git config user.name "oak-bot"
           git config user.email "oak-bot@users.noreply.github.com"
